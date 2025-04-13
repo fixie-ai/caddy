@@ -235,6 +235,7 @@ func (u *Upstream) countHealthPass(delta int) error {
 	if result < 0 {
 		return fmt.Errorf("count below 0: %d", result)
 	}
+	u.activeFails.Store(0)
 	return nil
 }
 
@@ -245,6 +246,7 @@ func (u *Upstream) countHealthFail(delta int) error {
 	if result < 0 {
 		return fmt.Errorf("count below 0: %d", result)
 	}
+	u.activePasses.Store(0)
 	return nil
 }
 
