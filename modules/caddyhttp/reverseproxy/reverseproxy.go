@@ -230,7 +230,7 @@ type Handler struct {
 	// - `{http.reverse_proxy.header.*}` The headers from the response
 	HandleResponse []caddyhttp.ResponseHandler `json:"handle_response,omitempty"`
 
-	// A path that will return 200 OK when an upstream was succesfully selected
+	// A path that will return 200 OK when an upstream was successfully selected
 	// without actually proxying the request. This is useful to aggregate health
 	// checks.
 	ReadyPath string `json:"ready_path,omitempty"`
