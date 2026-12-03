@@ -36,7 +36,7 @@ type storVal struct {
 // determineStorage returns the top-level storage module from the given config.
 // It may return nil even if no error.
 func determineStorage(configFile string, configAdapter string) (*storVal, error) {
-	cfg, _, err := LoadConfig(configFile, configAdapter)
+	cfg, _, _, err := LoadConfig(configFile, configAdapter)
 	if err != nil {
 		return nil, err
 	}
@@ -51,8 +51,7 @@ func determineStorage(configFile string, configAdapter string) (*storVal, error)
 	err = json.Unmarshal(cfg, &tmpStruct)
 	if err != nil {
 		// default case, ignore the error
-		var jsonError *json.SyntaxError
-		if errors.As(err, &jsonError) {
+		if _, ok := errors.AsType[*json.SyntaxError](err); ok {
 			return nil, nil
 		}
 		return nil, err

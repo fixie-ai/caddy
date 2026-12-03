@@ -64,7 +64,10 @@ func init() {
 	RegisterGlobalOption("preferred_chains", parseOptPreferredChains)
 	RegisterGlobalOption("persist_config", parseOptPersistConfig)
 	RegisterGlobalOption("dns", parseOptDNS)
+	RegisterGlobalOption("tls_resolvers", parseOptTLSResolvers)
+	RegisterGlobalOption("tls_automate_names", parseOptAutomateNames)
 	RegisterGlobalOption("ech", parseOptECH)
+	RegisterGlobalOption("renewal_window_ratio", parseOptRenewalWindowRatio)
 }
 
 func parseOptTrue(d *caddyfile.Dispenser, _ any) (any, error) { return true, nil }
@@ -99,7 +102,7 @@ func parseOptHTTPSPort(d *caddyfile.Dispenser, _ any) (any, error) {
 	return httpsPort, nil
 }
 
-func parseOptOrder(d *caddyfile.Dispenser, _ any) (any, error) {
+func parseOptOrder(d *caddyfile.Dispenser, existing any) (any, error) {
 	d.Next() // consume option name
 
 	// get directive name
@@ -117,8 +120,16 @@ func parseOptOrder(d *caddyfile.Dispenser, _ any) (any, error) {
 	}
 	pos := Positional(d.Val())
 
+	// build on what an earlier order option in this same Caddyfile produced;
+	// the first one starts from a clone of the order the plugins registered,
+	// so from here on we're only ever editing a slice this adaptation owns
+	order, ok := existing.([]string)
+	if !ok {
+		order = slices.Clone(directiveOrder)
+	}
+
 	// if directive already had an order, drop it
-	newOrder := slices.DeleteFunc(directiveOrder, func(d string) bool {
+	newOrder := slices.DeleteFunc(order, func(d string) bool {
 		return d == dirName
 	})
 
@@ -129,7 +140,6 @@ func parseOptOrder(d *caddyfile.Dispenser, _ any) (any, error) {
 		if d.NextArg() {
 			return nil, d.ArgErr()
 		}
-		directiveOrder = newOrder
 		return newOrder, nil
 
 	case Last:
@@ -137,7 +147,6 @@ func parseOptOrder(d *caddyfile.Dispenser, _ any) (any, error) {
 		if d.NextArg() {
 			return nil, d.ArgErr()
 		}
-		directiveOrder = newOrder
 		return newOrder, nil
 
 	// if it's Before or After, continue
@@ -168,8 +177,6 @@ func parseOptOrder(d *caddyfile.Dispenser, _ any) (any, error) {
 	}
 	// insert the directive into the new order
 	newOrder = slices.Insert(newOrder, targetIndex, dirName)
-
-	directiveOrder = newOrder
 
 	return newOrder, nil
 }
@@ -303,6 +310,31 @@ func parseOptSingleString(d *caddyfile.Dispenser, _ any) (any, error) {
 		return "", d.ArgErr()
 	}
 	return val, nil
+}
+
+func parseOptTLSResolvers(d *caddyfile.Dispenser, _ any) (any, error) {
+	d.Next() // consume option name
+	resolvers := d.RemainingArgs()
+	if len(resolvers) == 0 {
+		return nil, d.ArgErr()
+	}
+	return resolvers, nil
+}
+
+// parseOptAutomateNames parses the tls_automate_names global option, which
+// names subjects to manage certificates for without serving them. Repeating
+// the option appends to the list rather than replacing it, so a long list can
+// be split over several lines.
+func parseOptAutomateNames(d *caddyfile.Dispenser, existing any) (any, error) {
+	d.Next() // consume option name
+	names := d.RemainingArgs()
+	if len(names) == 0 {
+		return nil, d.ArgErr()
+	}
+	if previous, ok := existing.([]string); ok {
+		names = append(previous, names...)
+	}
+	return names, nil
 }
 
 func parseOptDefaultBind(d *caddyfile.Dispenser, _ any) (any, error) {
@@ -457,11 +489,8 @@ func parseOptAutoHTTPS(d *caddyfile.Dispenser, _ any) (any, error) {
 		case "disable_redirects":
 		case "disable_certs":
 		case "ignore_loaded_certs":
-		case "prefer_wildcard":
-			break
-
 		default:
-			return "", d.Errf("auto_https must be one of 'off', 'disable_redirects', 'disable_certs', 'ignore_loaded_certs', or 'prefer_wildcard'")
+			return "", d.Errf("auto_https must be one of 'off', 'disable_redirects', 'disable_certs', or 'ignore_loaded_certs'")
 		}
 	}
 	return val, nil
@@ -474,6 +503,10 @@ func unmarshalCaddyfileMetricsOptions(d *caddyfile.Dispenser) (any, error) {
 		switch d.Val() {
 		case "per_host":
 			metrics.PerHost = true
+		case "observe_catchall_hosts":
+			metrics.ObserveCatchallHosts = true
+		case "otlp":
+			metrics.OTLP = true
 		default:
 			return nil, d.Errf("unrecognized servers option '%s'", d.Val())
 		}
@@ -557,8 +590,14 @@ func parseOptPreferredChains(d *caddyfile.Dispenser, _ any) (any, error) {
 
 func parseOptDNS(d *caddyfile.Dispenser, _ any) (any, error) {
 	d.Next() // consume option name
+	optName := d.Val()
 
-	if !d.Next() { // get DNS module name
+	// get DNS module name
+	if !d.Next() {
+		// this is allowed if this is the "acme_dns" option since it may refer to the globally-configured "dns" option's value
+		if optName == "acme_dns" {
+			return nil, nil
+		}
 		return nil, d.ArgErr()
 	}
 	modID := "dns.providers." + d.Val()
@@ -618,4 +657,23 @@ func parseOptECH(d *caddyfile.Dispenser, _ any) (any, error) {
 	}
 
 	return ech, nil
+}
+
+func parseOptRenewalWindowRatio(d *caddyfile.Dispenser, _ any) (any, error) {
+	d.Next() // consume option name
+	if !d.Next() {
+		return 0, d.ArgErr()
+	}
+	val := d.Val()
+	ratio, err := strconv.ParseFloat(val, 64)
+	if err != nil {
+		return 0, d.Errf("parsing renewal_window_ratio: %v", err)
+	}
+	if ratio <= 0 || ratio >= 1 {
+		return 0, d.Errf("renewal_window_ratio must be between 0 and 1 (exclusive)")
+	}
+	if d.Next() {
+		return 0, d.ArgErr()
+	}
+	return ratio, nil
 }

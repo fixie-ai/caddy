@@ -16,6 +16,7 @@ package httpcaddyfile
 
 import (
 	"encoding/json"
+	"maps"
 	"net"
 	"slices"
 	"sort"
@@ -55,10 +56,12 @@ var defaultDirectiveOrder = []string{
 	"skip_log", // TODO: deprecated, renamed to log_skip
 	"log_skip",
 	"log_name",
+	"log_level",
 
 	"header",
 	"copy_response_headers", // only in reverse_proxy's handle_response
 	"request_body",
+	"timeouts", // wraps the response writer, so keep it close to the real writer, ahead of encode/push/etc.
 
 	"redir",
 
@@ -97,9 +100,23 @@ var defaultDirectiveOrder = []string{
 }
 
 // directiveOrder specifies the order to apply directives
-// in HTTP routes, after being modified by either the
-// plugins or by the user via the "order" global option.
+// in HTTP routes, after being modified by the plugins.
+// It is only written during plugin registration, i.e.
+// before any adaptation runs; adaptations only read it,
+// since the user's "order" global option is kept per
+// adaptation in options["order"] instead.
 var directiveOrder = defaultDirectiveOrder
+
+// directiveOrderFor returns the directive order to use for the
+// adaptation these options belong to. That's whatever the "order"
+// global option built up, or the plugin-registered order if the
+// Caddyfile didn't use it.
+func directiveOrderFor(options map[string]any) []string {
+	if order, ok := options["order"].([]string); ok {
+		return order
+	}
+	return directiveOrder
+}
 
 // RegisterDirective registers a unique directive dir with an
 // associated unmarshaling (setup) function. When directive dir
@@ -167,18 +184,14 @@ func RegisterDirectiveOrder(dir string, position Positional, standardDir string)
 		panic("the 3rd argument '" + standardDir + "' must be a directive that exists in the standard distribution of Caddy")
 	}
 
-	// insert directive into proper position
-	newOrder := directiveOrder
-	for i, d := range newOrder {
-		if d != standardDir {
-			continue
+	// insert directive into proper position, into a copy so that we
+	// never write into the array backing defaultDirectiveOrder
+	newOrder := slices.Clone(directiveOrder)
+	if i := slices.Index(newOrder, standardDir); i >= 0 {
+		if position == After {
+			i++
 		}
-		if position == Before {
-			newOrder = append(newOrder[:i], append([]string{dir}, newOrder[i:]...)...)
-		} else if position == After {
-			newOrder = append(newOrder[:i+1], append([]string{dir}, newOrder[i+1:]...)...)
-		}
-		break
+		newOrder = slices.Insert(newOrder, i, dir)
 	}
 	directiveOrder = newOrder
 }
@@ -199,7 +212,10 @@ func RegisterGlobalOption(opt string, setupFunc UnmarshalGlobalFunc) {
 type Helper struct {
 	*caddyfile.Dispenser
 	// State stores intermediate variables during caddyfile adaptation.
-	State        map[string]any
+	State map[string]any
+	// BlockState stores intermediate variables scoped to the current block.
+	// It propagates down, but unlike state not back up from child to parent.
+	BlockState   map[string]any
 	options      map[string]any
 	warnings     *[]caddyconfig.Warning
 	matcherDefs  map[string]caddy.ModuleMap
@@ -210,6 +226,14 @@ type Helper struct {
 // Option gets the option keyed by name.
 func (h Helper) Option(name string) any {
 	return h.options[name]
+}
+
+// IsNamedRoute returns true if the directive is in a named route.
+// Named routes are adapted before the site blocks, with their own
+// State, so values a directive keeps in State aren't shared with
+// the site blocks.
+func (h Helper) IsNamedRoute() bool {
+	return h.parentBlock.IsNamedRoute
 }
 
 // Caddyfiles returns the list of config files from
@@ -341,7 +365,7 @@ func ParseSegmentAsSubroute(h Helper) (caddyhttp.MiddlewareHandler, error) {
 		return nil, err
 	}
 
-	return buildSubroute(allResults, h.groupCounter, true)
+	return buildSubroute(allResults, h.groupCounter, directiveOrderFor(h.options))
 }
 
 // parseSegmentAsConfig parses the segment such that its subdirectives
@@ -365,9 +389,7 @@ func parseSegmentAsConfig(h Helper) ([]ConfigValue, error) {
 		// copy existing matcher definitions so we can augment
 		// new ones that are defined only in this scope
 		matcherDefs := make(map[string]caddy.ModuleMap, len(h.matcherDefs))
-		for key, val := range h.matcherDefs {
-			matcherDefs[key] = val
-		}
+		maps.Copy(matcherDefs, h.matcherDefs)
 
 		// find and extract any embedded matcher definitions in this scope
 		for i := 0; i < len(segments); i++ {
@@ -384,6 +406,11 @@ func parseSegmentAsConfig(h Helper) ([]ConfigValue, error) {
 			}
 		}
 
+		// clone BlockState once for the entire block so sibling directives
+		// can share state, but changes don't leak to the parent scope
+		subBlockState := make(map[string]any, len(h.BlockState))
+		maps.Copy(subBlockState, h.BlockState)
+
 		// with matchers ready to go, evaluate each directive's segment
 		for _, seg := range segments {
 			dir := seg.Directive()
@@ -395,6 +422,7 @@ func parseSegmentAsConfig(h Helper) ([]ConfigValue, error) {
 			subHelper := h
 			subHelper.Dispenser = caddyfile.NewDispenser(seg)
 			subHelper.matcherDefs = matcherDefs
+			subHelper.BlockState = subBlockState
 
 			results, err := dirFunc(subHelper)
 			if err != nil {
@@ -433,9 +461,9 @@ type ConfigValue struct {
 	directive string
 }
 
-func sortRoutes(routes []ConfigValue) {
+func sortRoutes(routes []ConfigValue, order []string) {
 	dirPositions := make(map[string]int)
-	for i, dir := range directiveOrder {
+	for i, dir := range order {
 		dirPositions[dir] = i
 	}
 
@@ -444,6 +472,15 @@ func sortRoutes(routes []ConfigValue) {
 		iDir, jDir := routes[i].directive, routes[j].directive
 		if iDir != jDir {
 			return dirPositions[iDir] < dirPositions[jDir]
+		}
+
+		// some directives involve setting values which can overwrite
+		// each other, so it makes most sense to reverse the order so
+		// that the least-specific matcher is first, allowing the last
+		// matching one to win; we swap i and j instead of using !,
+		// so matchers that can't be compared keep their order
+		if iDir == "vars" || iDir == "log_level" {
+			i, j = j, i
 		}
 
 		// directives are the same; sub-sort by path matcher length if there's
@@ -483,10 +520,27 @@ func sortRoutes(routes []ConfigValue) {
 			// we can only confidently compare path lengths if both
 			// directives have a single path to match (issue #5037)
 			if iPathLen > 0 && jPathLen > 0 {
+				// trim the trailing wildcard if there is one
+				iPathTrimmed := strings.TrimSuffix(iPM[0], "*")
+				jPathTrimmed := strings.TrimSuffix(jPM[0], "*")
+
 				// if both paths are the same except for a trailing wildcard,
 				// sort by the shorter path first (which is more specific)
-				if strings.TrimSuffix(iPM[0], "*") == strings.TrimSuffix(jPM[0], "*") {
+				if iPathTrimmed == jPathTrimmed {
 					return iPathLen < jPathLen
+				}
+
+				// we use the trimmed length to compare the paths
+				// https://github.com/caddyserver/caddy/issues/7012#issuecomment-2870142195
+				// credit to https://github.com/Hellio404
+				// for sorts with many items, mixing matchers w/ and w/o wildcards will confuse the sort and result in incorrect orders
+				iPathLen = len(iPathTrimmed)
+				jPathLen = len(jPathTrimmed)
+
+				// if both paths have the same length, sort lexically
+				// https://github.com/caddyserver/caddy/pull/7015#issuecomment-2871993588
+				if iPathLen == jPathLen {
+					return iPathTrimmed < jPathTrimmed
 				}
 
 				// sort most-specific (longest) path first
@@ -499,15 +553,7 @@ func sortRoutes(routes []ConfigValue) {
 			return len(iRoute.MatcherSetsRaw) > 0 && len(jRoute.MatcherSetsRaw) == 0
 		}()
 
-		// some directives involve setting values which can overwrite
-		// each other, so it makes most sense to reverse the order so
-		// that the least-specific matcher is first, allowing the last
-		// matching one to win
-		if iDir == "vars" {
-			return !sortByPath
-		}
-
-		// everything else is most-specific matcher first
+		// most-specific matcher first (or last for vars and log_level, see above)
 		return sortByPath
 	})
 }

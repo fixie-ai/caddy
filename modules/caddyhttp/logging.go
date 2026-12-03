@@ -15,17 +15,29 @@
 package caddyhttp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/exp/zapslog"
 	"go.uber.org/zap/zapcore"
 
 	"github.com/caddyserver/caddy/v2"
 )
+
+func init() {
+	caddy.RegisterSlogHandlerFactory(func(handler slog.Handler, core zapcore.Core, moduleID string) slog.Handler {
+		return &extraFieldsSlogHandler{defaultHandler: handler, core: core, moduleID: moduleID}
+	})
+}
 
 // ServerLogConfig describes a server's logging configuration. If
 // enabled without customization, all requests to this server are
@@ -123,6 +135,9 @@ func (slc ServerLogConfig) wrapLogger(logger *zap.Logger, req *http.Request) []*
 }
 
 func (slc ServerLogConfig) getLoggerHosts(host string) []string {
+	// hostnames are case insensitive, keys were lowercased during provisioning
+	host = strings.ToLower(host)
+
 	// try the exact hostname first
 	if hosts, ok := slc.LoggerNames[host]; ok {
 		return hosts
@@ -142,6 +157,29 @@ func (slc ServerLogConfig) getLoggerHosts(host string) []string {
 	}
 
 	return []string{slc.DefaultLoggerName}
+}
+
+// normalizeLoggerNames lowercases the hostname keys of LoggerNames
+// because hostnames are case-insensitive. When two keys differ only
+// by case, their logger names are merged
+func (slc *ServerLogConfig) normalizeLoggerNames() {
+	if len(slc.LoggerNames) == 0 {
+		return
+	}
+	normalized := make(map[string]StringArray, len(slc.LoggerNames))
+	// iterate in sorted order so merged logger names are deterministic
+	for _, host := range slices.Sorted(maps.Keys(slc.LoggerNames)) {
+		lowerHost := strings.ToLower(host)
+		merged := normalized[lowerHost]
+		for _, name := range slc.LoggerNames[host] {
+			if !slices.Contains(merged, name) {
+				merged = append(merged, name)
+			}
+		}
+		// keep empty mappings, they disable logging for the host
+		normalized[lowerHost] = merged
+	}
+	slc.LoggerNames = normalized
 }
 
 func (slc *ServerLogConfig) clone() *ServerLogConfig {
@@ -194,8 +232,7 @@ func (sa *StringArray) UnmarshalJSON(b []byte) error {
 // If err is a HandlerError, the returned values will
 // have richer information.
 func errLogValues(err error) (status int, msg string, fields func() []zapcore.Field) {
-	var handlerErr HandlerError
-	if errors.As(err, &handlerErr) {
+	if handlerErr, ok := errors.AsType[HandlerError](err); ok {
 		status = handlerErr.StatusCode
 		if handlerErr.Err == nil {
 			msg = err.Error()
@@ -209,7 +246,7 @@ func errLogValues(err error) (status int, msg string, fields func() []zapcore.Fi
 				zap.String("err_trace", handlerErr.Trace),
 			}
 		}
-		return
+		return status, msg, fields
 	}
 	fields = func() []zapcore.Field {
 		return []zapcore.Field{
@@ -218,22 +255,26 @@ func errLogValues(err error) (status int, msg string, fields func() []zapcore.Fi
 	}
 	status = http.StatusInternalServerError
 	msg = err.Error()
-	return
+	return status, msg, fields
 }
 
 // ExtraLogFields is a list of extra fields to log with every request.
 type ExtraLogFields struct {
-	fields []zapcore.Field
+	fields   []zapcore.Field
+	handlers sync.Map
 }
 
 // Add adds a field to the list of extra fields to log.
 func (e *ExtraLogFields) Add(field zap.Field) {
+	e.handlers.Clear()
 	e.fields = append(e.fields, field)
 }
 
 // Set sets a field in the list of extra fields to log.
 // If the field already exists, it is replaced.
 func (e *ExtraLogFields) Set(field zap.Field) {
+	e.handlers.Clear()
+
 	for i := range e.fields {
 		if e.fields[i].Key == field.Key {
 			e.fields[i] = field
@@ -243,10 +284,37 @@ func (e *ExtraLogFields) Set(field zap.Field) {
 	e.fields = append(e.fields, field)
 }
 
+func (e *ExtraLogFields) getSloggerHandler(handler *extraFieldsSlogHandler) (h slog.Handler) {
+	if existing, ok := e.handlers.Load(handler); ok {
+		return existing.(slog.Handler)
+	}
+
+	if handler.moduleID == "" {
+		h = zapslog.NewHandler(handler.core.With(e.fields))
+	} else {
+		h = zapslog.NewHandler(handler.core.With(e.fields), zapslog.WithName(handler.moduleID))
+	}
+
+	if handler.group != "" {
+		h = h.WithGroup(handler.group)
+	}
+	if handler.attrs != nil {
+		h = h.WithAttrs(handler.attrs)
+	}
+
+	e.handlers.Store(handler, h)
+
+	return h
+}
+
 const (
 	// Variable name used to indicate that this request
 	// should be omitted from the access logs
 	LogSkipVar string = "log_skip"
+
+	// LogLevelVar is the request variable used to override access log severity.
+	// Supported string values are DEBUG, INFO, WARN, and ERROR (case-insensitive).
+	LogLevelVar string = "log_level"
 
 	// For adding additional fields to the access logs
 	ExtraLogFieldsCtxKey caddy.CtxKey = "extra_log_fields"
@@ -254,3 +322,43 @@ const (
 	// Variable name used to indicate the logger to be used
 	AccessLoggerNameVarKey string = "access_logger_names"
 )
+
+type extraFieldsSlogHandler struct {
+	defaultHandler slog.Handler
+	core           zapcore.Core
+	moduleID       string
+	group          string
+	attrs          []slog.Attr
+}
+
+func (e *extraFieldsSlogHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return e.defaultHandler.Enabled(ctx, level)
+}
+
+func (e *extraFieldsSlogHandler) Handle(ctx context.Context, record slog.Record) error {
+	if elf, ok := ctx.Value(ExtraLogFieldsCtxKey).(*ExtraLogFields); ok {
+		return elf.getSloggerHandler(e).Handle(ctx, record)
+	}
+
+	return e.defaultHandler.Handle(ctx, record)
+}
+
+func (e *extraFieldsSlogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &extraFieldsSlogHandler{
+		e.defaultHandler.WithAttrs(attrs),
+		e.core,
+		e.moduleID,
+		e.group,
+		append(e.attrs, attrs...),
+	}
+}
+
+func (e *extraFieldsSlogHandler) WithGroup(name string) slog.Handler {
+	return &extraFieldsSlogHandler{
+		e.defaultHandler.WithGroup(name),
+		e.core,
+		e.moduleID,
+		name,
+		e.attrs,
+	}
+}

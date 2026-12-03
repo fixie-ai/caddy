@@ -1,16 +1,17 @@
-{
-	auto_https prefer_wildcard
-}
-
 *.example.com {
 	tls {
-		dns mock
+		client_auth {
+			mode require_and_verify
+			trust_pool file {
+				pem_file ../caddy.ca.cer
+			}
+		}
 	}
-	respond "fallback"
+	respond "wildcard"
 }
 
-foo.example.com {
-	respond "foo"
+public.example.com {
+	respond "public"
 }
 ----------
 {
@@ -26,7 +27,7 @@ foo.example.com {
 							"match": [
 								{
 									"host": [
-										"foo.example.com"
+										"public.example.com"
 									]
 								}
 							],
@@ -37,7 +38,7 @@ foo.example.com {
 										{
 											"handle": [
 												{
-													"body": "foo",
+													"body": "public",
 													"handler": "static_response"
 												}
 											]
@@ -62,7 +63,7 @@ foo.example.com {
 										{
 											"handle": [
 												{
-													"body": "fallback",
+													"body": "wildcard",
 													"handler": "static_response"
 												}
 											]
@@ -73,36 +74,33 @@ foo.example.com {
 							"terminal": true
 						}
 					],
-					"automatic_https": {
-						"skip_certificates": [
-							"foo.example.com"
-						],
-						"prefer_wildcard": true
-					}
-				}
-			}
-		},
-		"tls": {
-			"automation": {
-				"policies": [
-					{
-						"subjects": [
-							"*.example.com"
-						],
-						"issuers": [
-							{
-								"challenges": {
-									"dns": {
-										"provider": {
-											"name": "mock"
-										}
-									}
-								},
-								"module": "acme"
+					"tls_connection_policies": [
+						{
+							"match": {
+								"sni": [
+									"public.example.com"
+								]
 							}
-						]
-					}
-				]
+						},
+						{
+							"match": {
+								"sni": [
+									"*.example.com"
+								]
+							},
+							"client_authentication": {
+								"ca": {
+									"pem_files": [
+										"../caddy.ca.cer"
+									],
+									"provider": "file"
+								},
+								"mode": "require_and_verify"
+							}
+						},
+						{}
+					]
+				}
 			}
 		}
 	}

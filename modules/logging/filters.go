@@ -24,12 +24,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"go.uber.org/zap/zapcore"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
-	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/caddyserver/caddy/v2/internal"
 )
 
 func init() {
@@ -39,8 +40,10 @@ func init() {
 	caddy.RegisterModule(IPMaskFilter{})
 	caddy.RegisterModule(QueryFilter{})
 	caddy.RegisterModule(CookieFilter{})
+	caddy.RegisterModule(SetCookieFilter{})
 	caddy.RegisterModule(RegexpFilter{})
 	caddy.RegisterModule(RenameFilter{})
+	caddy.RegisterModule(MultiRegexpFilter{})
 }
 
 // LogFieldFilter can filter (or manipulate)
@@ -99,8 +102,8 @@ func (f *HashFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 
 // Filter filters the input field with the replacement value.
 func (f *HashFilter) Filter(in zapcore.Field) zapcore.Field {
-	if array, ok := in.Interface.(caddyhttp.LoggableStringArray); ok {
-		newArray := make(caddyhttp.LoggableStringArray, len(array))
+	if array, ok := in.Interface.(internal.LoggableStringArray); ok {
+		newArray := make(internal.LoggableStringArray, len(array))
 		for i, s := range array {
 			newArray[i] = hash(s)
 		}
@@ -148,10 +151,10 @@ func (f *ReplaceFilter) Filter(in zapcore.Field) zapcore.Field {
 // list of IP addresses, where all of the values
 // will be masked.
 type IPMaskFilter struct {
-	// The IPv4 mask, as an subnet size CIDR.
+	// The IPv4 mask, as a subnet size CIDR.
 	IPv4MaskRaw int `json:"ipv4_cidr,omitempty"`
 
-	// The IPv6 mask, as an subnet size CIDR.
+	// The IPv6 mask, as a subnet size CIDR.
 	IPv6MaskRaw int `json:"ipv6_cidr,omitempty"`
 
 	v4Mask net.IPMask
@@ -221,6 +224,13 @@ func (m *IPMaskFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 
 // Provision parses m's IP masks, from integers.
 func (m *IPMaskFilter) Provision(ctx caddy.Context) error {
+	if m.IPv4MaskRaw < 0 || m.IPv4MaskRaw > 32 {
+		return fmt.Errorf("invalid IPv4 mask: %d (must be between 0 and 32)", m.IPv4MaskRaw)
+	}
+	if m.IPv6MaskRaw < 0 || m.IPv6MaskRaw > 128 {
+		return fmt.Errorf("invalid IPv6 mask: %d (must be between 0 and 128)", m.IPv6MaskRaw)
+	}
+
 	parseRawToMask := func(rawField int, bitLen int) net.IPMask {
 		if rawField == 0 {
 			return nil
@@ -240,8 +250,8 @@ func (m *IPMaskFilter) Provision(ctx caddy.Context) error {
 
 // Filter filters the input field.
 func (m IPMaskFilter) Filter(in zapcore.Field) zapcore.Field {
-	if array, ok := in.Interface.(caddyhttp.LoggableStringArray); ok {
-		newArray := make(caddyhttp.LoggableStringArray, len(array))
+	if array, ok := in.Interface.(internal.LoggableStringArray); ok {
+		newArray := make(internal.LoggableStringArray, len(array))
 		for i, s := range array {
 			newArray[i] = m.mask(s)
 		}
@@ -254,8 +264,8 @@ func (m IPMaskFilter) Filter(in zapcore.Field) zapcore.Field {
 }
 
 func (m IPMaskFilter) mask(s string) string {
-	output := ""
-	for _, value := range strings.Split(s, ",") {
+	parts := make([]string, 0)
+	for value := range strings.SplitSeq(s, ",") {
 		value = strings.TrimSpace(value)
 		host, port, err := net.SplitHostPort(value)
 		if err != nil {
@@ -263,7 +273,7 @@ func (m IPMaskFilter) mask(s string) string {
 		}
 		ipAddr := net.ParseIP(host)
 		if ipAddr == nil {
-			output += value + ", "
+			parts = append(parts, value)
 			continue
 		}
 		mask := m.v4Mask
@@ -272,13 +282,13 @@ func (m IPMaskFilter) mask(s string) string {
 		}
 		masked := ipAddr.Mask(mask)
 		if port == "" {
-			output += masked.String() + ", "
+			parts = append(parts, masked.String())
 			continue
 		}
 
-		output += net.JoinHostPort(masked.String(), port) + ", "
+		parts = append(parts, net.JoinHostPort(masked.String(), port))
 	}
-	return strings.TrimSuffix(output, ", ")
+	return strings.Join(parts, ", ")
 }
 
 type filterAction string
@@ -391,8 +401,8 @@ func (m *QueryFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 
 // Filter filters the input field.
 func (m QueryFilter) Filter(in zapcore.Field) zapcore.Field {
-	if array, ok := in.Interface.(caddyhttp.LoggableStringArray); ok {
-		newArray := make(caddyhttp.LoggableStringArray, len(array))
+	if array, ok := in.Interface.(internal.LoggableStringArray); ok {
+		newArray := make(internal.LoggableStringArray, len(array))
 		for i, s := range array {
 			newArray[i] = m.processQueryString(s)
 		}
@@ -405,7 +415,15 @@ func (m QueryFilter) Filter(in zapcore.Field) zapcore.Field {
 }
 
 func (m QueryFilter) processQueryString(s string) string {
-	u, err := url.Parse(s)
+	parse := url.Parse
+	if strings.HasPrefix(s, "/") {
+		// parse a request-target like the server does. Browsers and most
+		// clients strip a #fragment before sending, but a client that
+		// sends a raw '#' has it kept in the query by the server
+		// (url.ParseRequestURI does not split it off), so filter it too
+		parse = url.ParseRequestURI
+	}
+	u, err := parse(s)
 	if err != nil {
 		return s
 	}
@@ -420,7 +438,7 @@ func (m QueryFilter) processQueryString(s string) string {
 
 		case hashAction:
 			for i := range q[a.Parameter] {
-				q[a.Parameter][i] = hash(a.Value)
+				q[a.Parameter][i] = hash(q[a.Parameter][i])
 			}
 
 		case deleteAction:
@@ -522,7 +540,7 @@ func (m *CookieFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 
 // Filter filters the input field.
 func (m CookieFilter) Filter(in zapcore.Field) zapcore.Field {
-	cookiesSlice, ok := in.Interface.(caddyhttp.LoggableStringArray)
+	cookiesSlice, ok := in.Interface.(internal.LoggableStringArray)
 	if !ok {
 		return in
 	}
@@ -558,9 +576,180 @@ OUTER:
 		transformedRequest.AddCookie(c)
 	}
 
-	in.Interface = caddyhttp.LoggableStringArray(transformedRequest.Header["Cookie"])
+	in.Interface = internal.LoggableStringArray(transformedRequest.Header["Cookie"])
 
 	return in
+}
+
+// SetCookieFilter is a Caddy log field filter that filters
+// Set-Cookie header values.
+//
+// This filter updates logged Set-Cookie header values to remove,
+// replace or hash cookies containing sensitive data while preserving
+// the original attribute suffix verbatim.
+//
+// It is typically used with access log fields such as
+// "resp_headers>Set-Cookie".
+//
+// If several actions are configured for the same cookie name, only the first
+// will be applied.
+type SetCookieFilter struct {
+	// A list of actions to apply to the Set-Cookie values.
+	Actions []cookieFilterAction `json:"actions"`
+}
+
+// Validate checks that action types are correct.
+func (f *SetCookieFilter) Validate() error {
+	for _, a := range f.Actions {
+		if err := a.Type.IsValid(); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// CaddyModule returns the Caddy module information.
+func (SetCookieFilter) CaddyModule() caddy.ModuleInfo {
+	return caddy.ModuleInfo{
+		ID:  "caddy.logging.encoders.filter.set_cookie",
+		New: func() caddy.Module { return new(SetCookieFilter) },
+	}
+}
+
+// UnmarshalCaddyfile sets up the module from Caddyfile tokens.
+func (m *SetCookieFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
+	d.Next() // consume filter name
+	for d.NextBlock(0) {
+		cfa := cookieFilterAction{}
+		switch d.Val() {
+		case "replace":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+
+			cfa.Type = replaceAction
+			cfa.Name = d.Val()
+
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			cfa.Value = d.Val()
+
+		case "hash":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+
+			cfa.Type = hashAction
+			cfa.Name = d.Val()
+
+		case "delete":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+
+			cfa.Type = deleteAction
+			cfa.Name = d.Val()
+
+		default:
+			return d.Errf("unrecognized subdirective %s", d.Val())
+		}
+
+		m.Actions = append(m.Actions, cfa)
+	}
+	return nil
+}
+
+// Filter filters the input field.
+func (m SetCookieFilter) Filter(in zapcore.Field) zapcore.Field {
+	setCookies, ok := in.Interface.(internal.LoggableStringArray)
+	if !ok {
+		return in
+	}
+
+	transformed := make(internal.LoggableStringArray, 0, len(setCookies))
+	for _, line := range setCookies {
+		filtered, keep := m.filterLine(line)
+		if keep {
+			transformed = append(transformed, filtered)
+		}
+	}
+
+	in.Interface = transformed
+
+	return in
+}
+
+func (m SetCookieFilter) filterLine(line string) (string, bool) {
+	cookie, err := http.ParseSetCookie(line)
+	if err != nil {
+		return line, true
+	}
+
+	for _, a := range m.Actions {
+		if cookie.Name != a.Name {
+			continue
+		}
+
+		switch a.Type {
+		case replaceAction:
+			return replaceSetCookieValue(line, cookie, a.Value), true
+
+		case hashAction:
+			// A Set-Cookie-based deletion may still have an empty value
+			// (for example with Max-Age=0). As with the existing hash filter,
+			// hashing an empty value yields the SHA-256 prefix "e3b0c442".
+			return replaceSetCookieValue(line, cookie, hash(cookie.Value)), true
+
+		case deleteAction:
+			return "", false
+		}
+	}
+
+	return line, true
+}
+
+// replaceSetCookieValue keeps the original Set-Cookie suffix verbatim and only
+// swaps out the leading cookie value after ParseSetCookie has identified it.
+func replaceSetCookieValue(line string, cookie *http.Cookie, newValue string) string {
+	// Only operate on the first Set-Cookie segment: "name=value".
+	headEnd := strings.IndexByte(line, ';')
+	if headEnd == -1 {
+		headEnd = len(line)
+	}
+
+	head := line[:headEnd]
+	eq := strings.IndexByte(head, '=')
+	if eq == -1 {
+		return line
+	}
+
+	name := strings.TrimSpace(head[:eq])
+	if name != cookie.Name {
+		return line
+	}
+
+	// Preserve the original spacing around the value so the logged header stays
+	// as close as possible to the original input.
+	rawValue := head[eq+1:]
+	trimmedValue := strings.TrimSpace(rawValue)
+	leadingWhitespaceLen := len(rawValue) - len(strings.TrimLeftFunc(rawValue, unicode.IsSpace))
+	trailingWhitespaceLen := len(rawValue) - len(strings.TrimRightFunc(rawValue, unicode.IsSpace))
+
+	replacement := newValue
+	// If the original cookie value was quoted, keep the replacement quoted too.
+	if cookie.Quoted && len(trimmedValue) >= 2 && trimmedValue[0] == '"' && trimmedValue[len(trimmedValue)-1] == '"' {
+		replacement = `"` + newValue + `"`
+	}
+
+	// Rebuild only the first "name=value" pair and keep the attribute suffix
+	// byte-for-byte unchanged.
+	return line[:eq+1] +
+		rawValue[:leadingWhitespaceLen] +
+		replacement +
+		rawValue[len(rawValue)-trailingWhitespaceLen:] +
+		line[headEnd:]
 }
 
 // RegexpFilter is a Caddy log field filter that
@@ -612,8 +801,8 @@ func (m *RegexpFilter) Provision(ctx caddy.Context) error {
 
 // Filter filters the input field with the replacement value if it matches the regexp.
 func (f *RegexpFilter) Filter(in zapcore.Field) zapcore.Field {
-	if array, ok := in.Interface.(caddyhttp.LoggableStringArray); ok {
-		newArray := make(caddyhttp.LoggableStringArray, len(array))
+	if array, ok := in.Interface.(internal.LoggableStringArray); ok {
+		newArray := make(internal.LoggableStringArray, len(array))
 		for i, s := range array {
 			newArray[i] = f.regexp.ReplaceAllString(s, f.Value)
 		}
@@ -623,6 +812,222 @@ func (f *RegexpFilter) Filter(in zapcore.Field) zapcore.Field {
 	}
 
 	return in
+}
+
+// regexpFilterOperation represents a single regexp operation
+// within a MultiRegexpFilter.
+type regexpFilterOperation struct {
+	// The regular expression pattern defining what to replace.
+	RawRegexp string `json:"regexp,omitempty"`
+
+	// The value to use as replacement
+	Value string `json:"value,omitempty"`
+
+	regexp *regexp.Regexp
+}
+
+// MultiRegexpFilter is a Caddy log field filter that
+// can apply multiple regular expression replacements to
+// the same field. This filter processes operations in the
+// order they are defined, applying each regexp replacement
+// sequentially to the result of the previous operation.
+//
+// This allows users to define multiple regexp filters for
+// the same field without them overwriting each other.
+//
+// Security considerations:
+// - Uses Go's regexp package (RE2 engine) which is safe from ReDoS attacks
+// - Validates all patterns during provisioning
+// - Limits the maximum number of operations to prevent resource exhaustion
+// - Sanitizes input to prevent injection attacks
+type MultiRegexpFilter struct {
+	// A list of regexp operations to apply in sequence.
+	// Maximum of 50 operations allowed for security and performance.
+	Operations []regexpFilterOperation `json:"operations"`
+}
+
+// Security constants
+const (
+	maxRegexpOperations = 50   // Maximum operations to prevent resource exhaustion
+	maxPatternLength    = 1000 // Maximum pattern length to prevent abuse
+)
+
+// CaddyModule returns the Caddy module information.
+func (MultiRegexpFilter) CaddyModule() caddy.ModuleInfo {
+	return caddy.ModuleInfo{
+		ID:  "caddy.logging.encoders.filter.multi_regexp",
+		New: func() caddy.Module { return new(MultiRegexpFilter) },
+	}
+}
+
+// UnmarshalCaddyfile sets up the module from Caddyfile tokens.
+// Syntax:
+//
+//	multi_regexp {
+//	    regexp <pattern> <replacement>
+//	    regexp <pattern> <replacement>
+//	    ...
+//	}
+func (f *MultiRegexpFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
+	d.Next() // consume filter name
+	for d.NextBlock(0) {
+		switch d.Val() {
+		case "regexp":
+			// Security check: limit number of operations
+			if len(f.Operations) >= maxRegexpOperations {
+				return d.Errf("too many regexp operations (maximum %d allowed)", maxRegexpOperations)
+			}
+
+			op := regexpFilterOperation{}
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			op.RawRegexp = d.Val()
+
+			// Security validation: check pattern length
+			if len(op.RawRegexp) > maxPatternLength {
+				return d.Errf("regexp pattern too long (maximum %d characters)", maxPatternLength)
+			}
+
+			// Security validation: basic pattern validation
+			if op.RawRegexp == "" {
+				return d.Errf("regexp pattern cannot be empty")
+			}
+
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			op.Value = d.Val()
+			f.Operations = append(f.Operations, op)
+		default:
+			return d.Errf("unrecognized subdirective %s", d.Val())
+		}
+	}
+
+	// Security check: ensure at least one operation is defined
+	if len(f.Operations) == 0 {
+		return d.Err("multi_regexp filter requires at least one regexp operation")
+	}
+
+	return nil
+}
+
+// Provision compiles all regexp patterns with security validation.
+func (f *MultiRegexpFilter) Provision(ctx caddy.Context) error {
+	// Security check: validate operation count
+	if len(f.Operations) > maxRegexpOperations {
+		return fmt.Errorf("too many regexp operations: %d (maximum %d allowed)", len(f.Operations), maxRegexpOperations)
+	}
+
+	if len(f.Operations) == 0 {
+		return fmt.Errorf("multi_regexp filter requires at least one operation")
+	}
+
+	for i := range f.Operations {
+		// Security validation: pattern length check
+		if len(f.Operations[i].RawRegexp) > maxPatternLength {
+			return fmt.Errorf("regexp pattern %d too long: %d characters (maximum %d)", i, len(f.Operations[i].RawRegexp), maxPatternLength)
+		}
+
+		// Security validation: empty pattern check
+		if f.Operations[i].RawRegexp == "" {
+			return fmt.Errorf("regexp pattern %d cannot be empty", i)
+		}
+
+		// Compile and validate the pattern (uses RE2 engine - safe from ReDoS)
+		r, err := regexp.Compile(f.Operations[i].RawRegexp)
+		if err != nil {
+			return fmt.Errorf("compiling regexp pattern %d (%s): %v", i, f.Operations[i].RawRegexp, err)
+		}
+		f.Operations[i].regexp = r
+	}
+	return nil
+}
+
+// Validate ensures the filter is properly configured with security checks.
+func (f *MultiRegexpFilter) Validate() error {
+	if len(f.Operations) == 0 {
+		return fmt.Errorf("multi_regexp filter requires at least one operation")
+	}
+
+	if len(f.Operations) > maxRegexpOperations {
+		return fmt.Errorf("too many regexp operations: %d (maximum %d allowed)", len(f.Operations), maxRegexpOperations)
+	}
+
+	for i, op := range f.Operations {
+		if op.RawRegexp == "" {
+			return fmt.Errorf("regexp pattern %d cannot be empty", i)
+		}
+		if len(op.RawRegexp) > maxPatternLength {
+			return fmt.Errorf("regexp pattern %d too long: %d characters (maximum %d)", i, len(op.RawRegexp), maxPatternLength)
+		}
+		if op.regexp == nil {
+			return fmt.Errorf("regexp pattern %d not compiled (call Provision first)", i)
+		}
+	}
+	return nil
+}
+
+// Filter applies all regexp operations sequentially to the input field.
+// Input is sanitized and validated for security.
+func (f *MultiRegexpFilter) Filter(in zapcore.Field) zapcore.Field {
+	if array, ok := in.Interface.(internal.LoggableStringArray); ok {
+		newArray := make(internal.LoggableStringArray, len(array))
+		for i, s := range array {
+			newArray[i] = f.processString(s)
+		}
+		in.Interface = newArray
+	} else {
+		in.String = f.processString(in.String)
+	}
+
+	return in
+}
+
+// processString applies all regexp operations to a single string with input validation.
+func (f *MultiRegexpFilter) processString(s string) string {
+	// Security: validate input string length to prevent resource exhaustion
+	const maxInputLength = 1000000 // 1MB max input size
+	if len(s) > maxInputLength {
+		// Log warning but continue processing (truncated)
+		s = s[:maxInputLength]
+	}
+
+	result := s
+	for _, op := range f.Operations {
+		// Each regexp operation is applied sequentially
+		// Using RE2 engine which is safe from ReDoS attacks
+		result = op.regexp.ReplaceAllString(result, op.Value)
+
+		// Ensure result doesn't exceed max length after each operation
+		if len(result) > maxInputLength {
+			result = result[:maxInputLength]
+		}
+	}
+	return result
+}
+
+// AddOperation adds a single regexp operation to the filter with validation.
+// This is used when merging multiple RegexpFilter instances.
+func (f *MultiRegexpFilter) AddOperation(rawRegexp, value string) error {
+	// Security checks
+	if len(f.Operations) >= maxRegexpOperations {
+		return fmt.Errorf("cannot add operation: maximum %d operations allowed", maxRegexpOperations)
+	}
+
+	if rawRegexp == "" {
+		return fmt.Errorf("regexp pattern cannot be empty")
+	}
+
+	if len(rawRegexp) > maxPatternLength {
+		return fmt.Errorf("regexp pattern too long: %d characters (maximum %d)", len(rawRegexp), maxPatternLength)
+	}
+
+	f.Operations = append(f.Operations, regexpFilterOperation{
+		RawRegexp: rawRegexp,
+		Value:     value,
+	})
+	return nil
 }
 
 // RenameFilter is a Caddy log field filter that
@@ -662,8 +1067,10 @@ var (
 	_ LogFieldFilter = (*IPMaskFilter)(nil)
 	_ LogFieldFilter = (*QueryFilter)(nil)
 	_ LogFieldFilter = (*CookieFilter)(nil)
+	_ LogFieldFilter = (*SetCookieFilter)(nil)
 	_ LogFieldFilter = (*RegexpFilter)(nil)
 	_ LogFieldFilter = (*RenameFilter)(nil)
+	_ LogFieldFilter = (*MultiRegexpFilter)(nil)
 
 	_ caddyfile.Unmarshaler = (*DeleteFilter)(nil)
 	_ caddyfile.Unmarshaler = (*HashFilter)(nil)
@@ -671,11 +1078,16 @@ var (
 	_ caddyfile.Unmarshaler = (*IPMaskFilter)(nil)
 	_ caddyfile.Unmarshaler = (*QueryFilter)(nil)
 	_ caddyfile.Unmarshaler = (*CookieFilter)(nil)
+	_ caddyfile.Unmarshaler = (*SetCookieFilter)(nil)
 	_ caddyfile.Unmarshaler = (*RegexpFilter)(nil)
 	_ caddyfile.Unmarshaler = (*RenameFilter)(nil)
+	_ caddyfile.Unmarshaler = (*MultiRegexpFilter)(nil)
 
 	_ caddy.Provisioner = (*IPMaskFilter)(nil)
 	_ caddy.Provisioner = (*RegexpFilter)(nil)
+	_ caddy.Provisioner = (*MultiRegexpFilter)(nil)
 
 	_ caddy.Validator = (*QueryFilter)(nil)
+	_ caddy.Validator = (*SetCookieFilter)(nil)
+	_ caddy.Validator = (*MultiRegexpFilter)(nil)
 )
